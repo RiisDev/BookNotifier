@@ -7,7 +7,7 @@ using BookNotifier.Utilities;
 
 namespace BookNotifier.Integrations.RoyalRoad
 {
-	internal partial class RoyalRoadClient(int userId) : IDisposable
+	internal partial class RoyalRoadClient(int userId)
 	{
 		private record RoyalRoadBook(string Title, string Url, List<RoyalRoadChapter> Chapters, string? CoverUrl, string Status);
 
@@ -18,15 +18,23 @@ namespace BookNotifier.Integrations.RoyalRoad
 			[property: JsonPropertyName("date")] DateTime? ReleaseDate
 		);
 
-		private readonly HttpClient _client = ScraperHttpClient.Create(timeout: TimeSpan.FromSeconds(15));
-
-		public void Dispose()
-		{
-			GC.SuppressFinalize(this);
-			_client.Dispose();
-		}
+		private readonly string _sessionId = $"booknot-royalroad-{Guid.NewGuid():N}";
 
 		public async Task RunAsync()
+		{
+			try
+			{
+				Log("[royalroad] Creating flaresolver session...");
+				await Program.FlareClient.InitiateSession(_sessionId);
+				await RunCheckAsync();
+			}
+			finally
+			{
+				await Program.FlareClient.DestroySessionAsync(_sessionId);
+			}
+		}
+
+		private async Task RunCheckAsync()
 		{
 			Log($"[royalroad] Fetching Books for {userId}...");
 			List<RoyalRoadBook> currentBooks = await FetchAllFavouritesAsync();
@@ -135,14 +143,8 @@ namespace BookNotifier.Integrations.RoyalRoad
 		{
 			List<string> favourites = [];
 
-			(string responseContent, HttpStatusCode statusCode) = await HttpRetry.GetWithRetryAsync(
-				_client, $"https://www.royalroad.com/profile/{userId}/favorites?page={page}");
-
-			if (!HttpRetry.IsSuccess(statusCode))
-			{
-				LogError($"[RoyalRoad] Failed to get favourites ({statusCode}): {responseContent.ToBase64()}");
-				return favourites;
-			}
+			// GetSolver throws once its retries are exhausted, failing the run before any state is saved.
+			(string responseContent, _, _) = await Program.FlareClient.GetSolver($"https://www.royalroad.com/profile/{userId}/favorites?page={page}", _sessionId);
 
 			MatchCollection bookMatches = BookFavouriteRegex().Matches(responseContent);
 
@@ -171,11 +173,14 @@ namespace BookNotifier.Integrations.RoyalRoad
 
 		private async Task<RoyalRoadBook?> GetBookAsync(string url)
 		{
-			(string responseContent, HttpStatusCode statusCode) = await HttpRetry.GetWithRetryAsync(_client, url);
-
-			if (!HttpRetry.IsSuccess(statusCode))
+			string responseContent;
+			try
 			{
-				LogError($"[RoyalRoad] Failed to get book ({statusCode}): {url}");
+				(responseContent, _, _) = await Program.FlareClient.GetSolver(url, _sessionId);
+			}
+			catch (Exception ex)
+			{
+				LogError($"[RoyalRoad] Failed to get book {url}: {ex.Message}");
 				return null;
 			}
 

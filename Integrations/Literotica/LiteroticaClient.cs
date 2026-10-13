@@ -1,4 +1,5 @@
-﻿using System.Globalization;
+﻿using System.Diagnostics;
+using System.Globalization;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -106,6 +107,7 @@ namespace BookNotifier.Integrations.Literotica
 			HashSet<string> touchedWorkKeys = [];
 			int newChapterCount = 0;
 			int authorIndex = 0;
+			Stopwatch stopwatch = Stopwatch.StartNew();
 
 			foreach (string authorUsername in currentAuthorUsernames)
 			{
@@ -126,6 +128,12 @@ namespace BookNotifier.Integrations.Literotica
 				}
 
 				Log($"[literotica] [{authorIndex}/{currentAuthorUsernames.Count}] {authorUsername} has {works.Count} work(s).");
+
+				if (authorIndex == 1)
+				{
+					TimeSpan estimated = stopwatch.Elapsed * currentAuthorUsernames.Count;
+					Log($"[literotica] First author took {stopwatch.Elapsed.TotalSeconds:F1}s, estimated total: {estimated:mm\\:ss}");
+				}
 
 				foreach (StoryDatum work in works)
 				{

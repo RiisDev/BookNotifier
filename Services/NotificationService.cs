@@ -51,6 +51,7 @@ namespace BookNotifier.Services
 	{
 		private static readonly HttpClient Client = new()
 		{
+			Timeout = TimeSpan.FromSeconds(30),
 			DefaultRequestHeaders =
 			{
 				Accept = { new MediaTypeWithQualityHeaderValue("application/json") }

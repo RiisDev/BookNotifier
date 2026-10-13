@@ -19,6 +19,9 @@ namespace BookNotifier
 		private static bool RunOnce { get; set; }
 		public static bool IgnorePost { get; set; }
 
+		// Must exceed FlareSolver's 30m Cloudflare-ban wait.
+		private static readonly TimeSpan RunTimeout = TimeSpan.FromHours(1);
+
 		public static async Task Main(string[] args)
 		{
 			CultureInfo ci = new("en-CA");
@@ -53,6 +56,10 @@ namespace BookNotifier
 			if (notifiers.Length == 0)
 				throw new InvalidOperationException("NOTIFIER is empty. Expected one or more of: goodreads, scribblehub, literotica, royalroad, ao3.");
 
+			string[] needsFlareSolver = [.. notifiers.Intersect(["scribblehub", "royalroad", "ao3"])];
+			if (needsFlareSolver.Length > 0 && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("FLARESOLVER_URL")))
+				throw new InvalidOperationException($"FLARESOLVER_URL is required for: {string.Join(", ", needsFlareSolver)}.");
+
 			Log($"Starting notifiers: {string.Join(", ", notifiers)}");
 
 			IEnumerable<Task> notifierTasks = notifiers.Select(notifier => notifier switch
@@ -79,8 +86,14 @@ namespace BookNotifier
 				try
 				{
 					Log($"[{name}] Running...");
-					await action();
+					// A hung request (SDK call, webhook, etc.) would otherwise stall this loop forever;
+					// WaitAsync abandons the stuck run so the next cycle still happens.
+					await action().WaitAsync(RunTimeout);
 					Log($"[{name}] Check complete.");
+				}
+				catch (TimeoutException)
+				{
+					LogError($"[{name}] Run exceeded {RunTimeout.TotalMinutes}m and was abandoned, will retry next cycle.");
 				}
 				catch (Exception ex)
 				{
@@ -171,7 +184,7 @@ namespace BookNotifier
 		{
 			string userId = Environment.GetEnvironmentVariable("ROYALROAD_USERID") ?? throw new InvalidOperationException("Missing ROYALROAD_USERID environment variable.");
 			if (!int.TryParse(userId, out int userIdOut)) throw new InvalidOperationException($"Failed to parse {userId} as int");
-			using RoyalRoadClient client = new(userIdOut);
+			RoyalRoadClient client = new(userIdOut);
 			await client.RunAsync();
 		}
 	}
