@@ -8,7 +8,7 @@ using BookNotifier.Integrations.ScribbleHub;
 
 namespace BookNotifier.Services
 {
-	public static class FileStoreService
+	public static partial class FileStoreService
 	{
 		private static readonly JsonSerializerOptions JsonOptions = new()
 		{
@@ -74,6 +74,18 @@ namespace BookNotifier.Services
 			finally { ScheduleLock.Release(); }
 		}
 
+		// One-time marker: caches written before the full author list (/author/list) was scraped only hold each
+		// author's top 10, so the first full-list run must backfill silently instead of announcing every older book.
+		private static string GoodReadsFullListMarker => FilePath("goodreads.fulllist");
+
+		public static bool IsGoodReadsFullListBackfilled() => File.Exists(GoodReadsFullListMarker);
+
+		public static void MarkGoodReadsFullListBackfilled()
+		{
+			Directory.CreateDirectory(DataDir);
+			File.WriteAllText(GoodReadsFullListMarker, DateTimeOffset.UtcNow.ToString("o"));
+		}
+
 		public static Task<List<GoodReadsKnownBook>> LoadGoodReadsKnownBookRecordsAsync() =>
 			ReadAsync<List<GoodReadsKnownBook>>("goodreads.json", []);
 
@@ -81,7 +93,8 @@ namespace BookNotifier.Services
 		{
 			List<GoodReadsKnownBook> distinct = books
 				.GroupBy(CreateGoodReadsKey)
-				.Select(g => g.First())
+				// Same book can arrive from the author page and the series page; prefer the series-tagged copy.
+				.Select(g => g.OrderByDescending(x => x.SeriesName is not null).First())
 				.OrderBy(x => x.AuthorName)
 				.ThenBy(x => x.Title)
 				.ToList();
@@ -89,7 +102,13 @@ namespace BookNotifier.Services
 			return WriteAsync("goodreads.json", distinct);
 		}
 
-		public static string CreateGoodReadsKey(GoodReadsKnownBook book) => $"{book.AuthorName}|{book.Title}";
+		// Keyed by the numeric book ID in the URL (/book/show/<id>-slug): titles vary between the author
+		// and series pages ("Title" vs "Title (Series #1)") and change on rename. Title is only a fallback.
+		public static string CreateGoodReadsKey(GoodReadsKnownBook book) =>
+			GoodReadsBookIdRegex().Match(book.Url) is { Success: true } m ? m.Groups[1].Value : $"{book.AuthorName}|{book.Title}";
+
+		[System.Text.RegularExpressions.GeneratedRegex(@"/book/show/(\d+)")]
+		private static partial System.Text.RegularExpressions.Regex GoodReadsBookIdRegex();
 
 		public static Task<List<ScribbleSaveBookRoot>> LoadScribbleHubAsync() => ReadAsync<List<ScribbleSaveBookRoot>>("scribblehub.json", []);
 

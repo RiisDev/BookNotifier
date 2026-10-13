@@ -193,7 +193,11 @@ namespace BookNotifier.Services
 
 		private static async Task SendAsync(NotificationPayload payload)
 		{
-			if (Program.IgnorePost) return;
+			if (Program.IgnorePost)
+			{
+				Log($"[notify] --ignore-post: would send {payload.Event}: {payload.Title} ({payload.Author})");
+				return;
+			}
 
 			string? webhook = Environment.GetEnvironmentVariable("WEBHOOK");
 

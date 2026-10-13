@@ -1,3 +1,4 @@
+using BookNotifier.Services;
 using BookNotifier.Integrations.GoodReads;
 using BookNotifier.Integrations.ScribbleHub;
 
@@ -25,6 +26,16 @@ namespace BookNotifier.Utilities
 
 			Assert(GoodReadsClient.ParsePublicationInfo(null) is null,
 				"GoodReads null publication info returns null");
+
+			GoodReadsKnownBook gr1 = new() { Title = "The Only Sorcerer", AuthorName = "A", Url = "https://www.goodreads.com/book/show/244814976-the-only-sorcerer" };
+			GoodReadsKnownBook gr2 = gr1 with { Title = "The Only Sorcerer (Mage Academy Book 1)", Url = "https://www.goodreads.com/book/show/244814976" };
+			Assert(FileStoreService.CreateGoodReadsKey(gr1) == FileStoreService.CreateGoodReadsKey(gr2),
+				"GoodReads key survives title/slug changes");
+
+			Assert(GoodReadsClient.StripSeriesPosition("DESTINY;DIVINE #1") == "DESTINY;DIVINE"
+				&& GoodReadsClient.StripSeriesPosition("The Grand Imperial Prince #2.5") == "The Grand Imperial Prince"
+				&& GoodReadsClient.StripSeriesPosition("Series #1 Remix") == "Series #1 Remix",
+				"GoodReads series name drops trailing position only");
 
 			Log("[selftest] All checks passed.");
 		}

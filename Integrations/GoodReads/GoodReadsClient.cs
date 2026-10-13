@@ -9,7 +9,7 @@ using BookNotifier.Utilities;
 
 namespace BookNotifier.Integrations.GoodReads
 {
-	public class GoodReadsClient : IDisposable
+	public partial class GoodReadsClient : IDisposable
 	{
 
 
@@ -18,6 +18,9 @@ namespace BookNotifier.Integrations.GoodReads
 		private static string NormalizeUrl(string href) => new Uri(BaseUri, href).GetLeftPart(UriPartial.Path);
 
 		private readonly HttpClient _client = ScraperHttpClient.Create(timeout: TimeSpan.FromSeconds(15));
+
+		private const int MaxConcurrentBookFetches = 4;
+		private const int MaxAuthorPages = 20;
 
 		private readonly string _flareSessionId = $"booknot-goodreads-{Guid.NewGuid():N}";
 		private bool _flareSessionInitiated;
@@ -42,7 +45,7 @@ namespace BookNotifier.Integrations.GoodReads
 				_flareSessionInitiated = true;
 			}
 
-			(string content, int statusCode, _) = await Program.FlareClient.GetSolver(url, _flareSessionId);
+			(string content, int statusCode, _) = await Program.FlareClient.GetSolver(url, _flareSessionId, waitInSeconds: 6);
 
 			if (statusCode != 200 || content.Contains("AwsWafIntegration", StringComparison.Ordinal))
 				throw new HttpRequestException($"FlareSolver fallback failed for {url} (status {statusCode})");
@@ -76,8 +79,12 @@ namespace BookNotifier.Integrations.GoodReads
 
 			Log($"[goodreads] Found {bookUrls.Length} book(s) urls...");
 
+			// A few at a time: firing every book at once is what trips GoodReads' AWS WAF.
+			using SemaphoreSlim gate = new(MaxConcurrentBookFetches);
+
 			GoodReadsBookDetails?[] results = await Task.WhenAll(bookUrls.Select(async url =>
 			{
+				await gate.WaitAsync();
 				try
 				{
 					return await GetBookDetailsAsync(url);
@@ -86,6 +93,10 @@ namespace BookNotifier.Integrations.GoodReads
 				{
 					LogError($"[goodreads] Failed to parse book details for {url}: {ex.Message}");
 					return null;
+				}
+				finally
+				{
+					gate.Release();
 				}
 			}));
 
@@ -117,7 +128,7 @@ namespace BookNotifier.Integrations.GoodReads
 				series = new GoodReadsSeries
 				{
 					Id = Guid.NewGuid(),
-					Name = seriesAnchor.TextContent.Trim(),
+					Name = StripSeriesPosition(seriesAnchor.TextContent),
 					Url = new Uri(seriesAnchor.GetAttribute("href") ?? string.Empty)
 				};
 			}
@@ -181,6 +192,31 @@ namespace BookNotifier.Integrations.GoodReads
 			return details;
 		}
 
+		// The series link text carries the shelved book's position ("Mage Academy #1"); it isn't part of the name.
+		internal static string StripSeriesPosition(string name) => SeriesPositionSuffixRegex().Replace(name.Trim(), "");
+
+		[GeneratedRegex(@"\s*#\s*\d+(?:\.\d+)?$")]
+		private static partial Regex SeriesPositionSuffixRegex();
+
+		[GeneratedRegex(@"Book\s+(\d+(?:\.\d+)?)", RegexOptions.IgnoreCase)]
+		private static partial Regex SeriesBookNumberRegex();
+
+		// Each series-page entry sits in a listWithDividers__item whose <h3> reads "Book 2" (or "Book 2.5").
+		private static double? SeriesBookNumber(HtmlElement anchor)
+		{
+			for (HtmlElement? node = anchor; node is not null; node = node.Parent as HtmlElement)
+			{
+				if (!node.ClassList.Contains("listWithDividers__item", StringComparer.OrdinalIgnoreCase)) continue;
+
+				string? header = node.GetElementsByTagName("h3").FirstOrDefault()?.TextContent;
+				return header is not null && SeriesBookNumberRegex().Match(header) is { Success: true } m
+					? double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)
+					: null;
+			}
+
+			return null;
+		}
+
 		public async Task<GoodReadsBookDetails> GetBookSeriesDetails(GoodReadsBookDetails details)
 		{
 			Log($"[goodreads] {details.Book.Title} Series detected, grabbing series info...");
@@ -222,7 +258,7 @@ namespace BookNotifier.Integrations.GoodReads
 				{
 					Title = title,
 					Url = new Uri(normalizedUrl),
-					Position = books.Count + 1,
+					Position = SeriesBookNumber(anchor),
 					CoverUrl = coverImg.GetAttribute("src")
 				});
 			}
@@ -246,13 +282,40 @@ namespace BookNotifier.Integrations.GoodReads
 
 		public async Task<List<GoodReadsBook>> GetAuthorsBooks(Uri authorUrl)
 		{
-			string html = await GetStringWithRetryAsync(authorUrl);
-
-			HtmlDocument doc = HtmlDocument.Parse(html);
+			// /author/show only lists an author's top 10 books, so books rotating in and out of that top 10 looked
+			// like new releases. /author/list has every book, paginated; a page past the end 404s.
+			string listUrl = authorUrl.AbsoluteUri.Replace("/author/show/", "/author/list/");
 
 			List<GoodReadsBook> books = [];
-
 			HashSet<string> seen = [];
+
+			for (int page = 1; page <= MaxAuthorPages; page++)
+			{
+				string html;
+				try
+				{
+					html = await GetStringWithRetryAsync(page == 1 ? listUrl : $"{listUrl}?page={page}");
+				}
+				catch (HttpRequestException ex) when (page > 1 && ex.StatusCode == HttpStatusCode.NotFound)
+				{
+					break;
+				}
+
+				int before = books.Count;
+				ParseAuthorBooks(html, authorUrl, books, seen);
+
+				// An empty page (or one that repeats earlier books) means we've run out of pages.
+				if (books.Count == before) break;
+
+				await Task.Delay(Random.Shared.Next(500, 1500));
+			}
+
+			return books;
+		}
+
+		private static void ParseAuthorBooks(string html, Uri authorUrl, List<GoodReadsBook> books, HashSet<string> seen)
+		{
+			HtmlDocument doc = HtmlDocument.Parse(html);
 
 			IEnumerable<HtmlElement> rows = doc.All
 				.Where(static element =>
@@ -335,8 +398,6 @@ namespace BookNotifier.Integrations.GoodReads
 
 				books.Add(book);
 			}
-
-			return books;
 		}
 
 		internal static DateTime? ParsePublicationInfo(string? text)
@@ -358,14 +419,15 @@ namespace BookNotifier.Integrations.GoodReads
 		{
 			(string content, HttpStatusCode statusCode) = await HttpRetry.GetWithRetryAsync(_client, url, maxRetries, cancellationToken);
 
-			if (content.Contains("AwsWafIntegration", StringComparison.Ordinal))
+			// The WAF challenge is either an HTML page carrying AwsWafIntegration, or a bare 202 with an empty body.
+			if (content.Contains("AwsWafIntegration", StringComparison.Ordinal) || (statusCode == HttpStatusCode.Accepted && string.IsNullOrWhiteSpace(content)))
 			{
 				Log($"[goodreads] Hit AWS WAF challenge for {url}, falling back to FlareSolver...");
 				return await GetStringViaFlareSolverAsync(url);
 			}
 
 			if (!HttpRetry.IsSuccess(statusCode))
-				throw new HttpRequestException($"Request failed with status code {(int)statusCode} for {url}");
+				throw new HttpRequestException($"Request failed with status code {(int)statusCode} for {url}", null, statusCode);
 
 			return content;
 		}
@@ -375,7 +437,7 @@ namespace BookNotifier.Integrations.GoodReads
 			List<GoodReadsKnownBook> knownBookRecords = await FileStoreService.LoadGoodReadsKnownBookRecordsAsync();
 			HashSet<string> knownBooks = knownBookRecords.Select(FileStoreService.CreateGoodReadsKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-			bool isFirstRun = knownBooks.Count == 0;
+			bool isFirstRun = knownBooks.Count == 0 || !FileStoreService.IsGoodReadsFullListBackfilled();
 
 			List<GoodReadsKnownBook> updatedKnownBooks = [];
 			HashSet<string> processedAuthors = new(StringComparer.OrdinalIgnoreCase);
@@ -428,7 +490,7 @@ namespace BookNotifier.Integrations.GoodReads
 				if (details.Series is not null && seriesKnownBooks.Count == 0)
 				{
 					List<GoodReadsKnownBook> existingSeriesBooks = knownBookRecords
-						.Where(kb => kb.SeriesName == details.Series.Name)
+						.Where(kb => StripSeriesPosition(kb.SeriesName ?? "") == details.Series.Name)
 						.ToList();
 
 					if (existingSeriesBooks.Count > 0)
@@ -514,13 +576,14 @@ namespace BookNotifier.Integrations.GoodReads
 				}
 			}
 
-			foreach (GoodReadsKnownBook missing in knownBookRecords.Where(kb => !processedAuthors.Contains(kb.AuthorName)))
+			foreach (IGrouping<string, GoodReadsKnownBook> missing in knownBookRecords.Where(kb => !processedAuthors.Contains(kb.AuthorName)).GroupBy(kb => kb.AuthorName))
 			{
-				LogError($"[goodreads] Author '{missing.AuthorName}' missing from this run's reading list, keeping cached entry.");
-				updatedKnownBooks.Add(missing);
+				LogError($"[goodreads] Author '{missing.Key}' missing from this run's reading list, keeping {missing.Count()} cached book(s).");
+				updatedKnownBooks.AddRange(missing);
 			}
 
 			await FileStoreService.SaveGoodReadsKnownBooksAsync(updatedKnownBooks);
+			FileStoreService.MarkGoodReadsFullListBackfilled();
 		}
 	}
 

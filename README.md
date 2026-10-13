@@ -17,7 +17,7 @@ Supported platforms:
 - [RoyalRoad](https://www.royalroad.com) — new books and chapters entries from your favourites
 - [Ao3](https://www.archiveofourown.org) — new books and chapters entries from your favourites
 
-One container, one `.env` file. Run one notifier or all three concurrently.
+One container, one `.env` file. Run one notifier or all five concurrently.
 
 ---
 
@@ -28,7 +28,7 @@ One container, one `.env` file. Run one notifier or all three concurrently.
 - A Discord Webhook URL
 
 > [!IMPORTANT]
-> AO3 and ScribbleHub require a [FlareSolver](https://github.com/FlareSolverr/FlareSolverr) instance to be running to use.
+> AO3, ScribbleHub and RoyalRoad require a [FlareSolver](https://github.com/FlareSolverr/FlareSolverr) instance (`FLARESOLVER_URL`). The container refuses to start if one of them is enabled without it. GoodReads uses it as a fallback when GoodReads' bot protection blocks a request.
 
 ---
 
@@ -37,7 +37,8 @@ One container, one `.env` file. Run one notifier or all three concurrently.
 | Launch Parameter | Description																			|
 | ---------------- | -------------------------------------------------------------------------------------- |
 | `--runonce`      | No matter the retry duration, the program will exit after all notifiers run.			|
-| `--ignore-post`  | Incase you just want the data files, you can ignore posting and it will run normally.  |
+| `--ignore-post`  | Incase you just want the data files, you can ignore posting and it will run normally. Skipped notifications are logged as `would send ...`. |
+| `--selftest`     | Runs the built-in helper checks and exits.																|
 
 ---
 
@@ -118,9 +119,9 @@ docker run -d \
 
 | Variable           | Description                                                                                                          |
 | ------------------ | -------------------------------------------------------------------------------------------------------------------- |
-| `NOTIFIER`         | Comma-separated list of notifiers to run. Valid values: `goodreads`, `scribblehub`, `literotica`, `royalroad`        |
+| `NOTIFIER`         | Comma-separated list of notifiers to run. Valid values: `goodreads`, `scribblehub`, `literotica`, `royalroad`, `ao3`  |
 | `WEBHOOK`          | Discord webhook URL where notifications will be sent                                                                 |
-| `FLARESOLVER_URL`  | URL of a locally instanced FlareSolverr to fix login issues                 |
+| `FLARESOLVER_URL`  | URL of a FlareSolverr instance (e.g. `http://flaresolverr:8191/v1`). Required for `scribblehub`, `royalroad` and `ao3`; fallback for `goodreads` |
 
 ### GoodReads
 
@@ -166,15 +167,19 @@ docker run -d \
 
 Each enabled notifier runs concurrently in its own loop on its own interval. They do not block or affect each other.
 
-**GoodReads** fetches your shelf, collects all distinct authors, retrieves their full book lists, and checks for new standalone books and series entries against the local cache. A fresh HTTP client is created each cycle to avoid caching issues.
+**GoodReads** fetches your shelf, collects all distinct authors, retrieves their **full** book lists (`/author/list`, all pages, not just the top 10), and checks for new standalone books and series entries against the local cache. Books are matched by their GoodReads ID, so retitled books aren't re-announced. Book pages are loaded a few at a time; if GoodReads' bot protection blocks a request it automatically retries through FlareSolver. The first run after upgrading to full author lists saves the extra books silently (marker file `data/goodreads.fulllist`).
 
 **ScribbleHub** fetches your PUBLIC reading list and each story's full table of contents, then compares the latest chapter against the cache. FlareSolver is REQUIRED.
 
-**Literotica** logs in once and reuses the session across cycles, checking for new stories from your favourite authors each interval.
+**Literotica** logs in each cycle and keeps a full catalog of your favourite authors. A full crawl only happens on the first run and when you favourite a new author (announced once, back catalog saved silently). Otherwise it reads the followed-authors activity feed (last 20 entries) and refreshes only the authors with something new; if the whole feed is unseen it refreshes everyone.
 
-**RoyalRoad** fetches your favourites, looks through all the books and checks for new chapters, will also look if new books are added.
+**RoyalRoad** fetches your favourites through FlareSolver, looks through all the books and checks for new chapters, will also look if new books are added. Books and chapters are matched by ID, so renamed fictions aren't re-announced.
 
 **Ao3** fetches your public bookmarks (Max first 3 pages), looks through all the books and checks for new chapters, will also look if new books are detected.
+
+**Restarts & schedule:** the time each notifier last finished is saved in `data/schedule.json`. After a restart a notifier waits out the remainder of its interval instead of running immediately, so restarting the container (e.g. nightly) won't reset a 12-hour check. A single run that hangs for over an hour is abandoned and retried next cycle.
+
+**Logs:** written to console and to `data/log-yyyy-MM-dd.txt`; one file per day, the newest 3 are kept.
 
 ---
 
@@ -197,11 +202,14 @@ docker stop book-notifier
 docker rm book-notifier
 ```
 
-To reset the cache:
+To reset the cache (the next run is a silent first run, so nothing is announced):
 
 ```bash
 rm -rf ./data
 ```
+
+> [!NOTE]
+> You don't need to wipe `data/` when upgrading. Keep it mounted as a volume: it holds the caches, `schedule.json` and the GoodReads backfill marker.
 
 ---
 

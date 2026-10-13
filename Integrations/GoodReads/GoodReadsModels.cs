@@ -33,7 +33,7 @@ namespace BookNotifier.Integrations.GoodReads
 
 		public required Uri Url { get; init; }
 
-		public required int Position { get; init; }
+		public double? Position { get; init; }
 
 		public string? CoverUrl { get; init; }
 	}
@@ -69,7 +69,7 @@ namespace BookNotifier.Integrations.GoodReads
 
 		public string? SeriesName { get; init; }
 
-		public int? SeriesPosition { get; init; }
+		public double? SeriesPosition { get; init; }
 
 		public DateTime? PublishedAt { get; init; }
 

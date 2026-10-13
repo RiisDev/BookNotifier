@@ -216,7 +216,8 @@ namespace BookNotifier.Services
 			);
 		}
 
-		public async Task<(string, int, string)> GetSolver(string url, string sessionId, [CallerMemberName] string caller = "")
+		// waitInSeconds lets in-page scripts finish before FlareSolverr answers; AWS WAF (GoodReads) needs it to solve its JS challenge.
+		public async Task<(string, int, string)> GetSolver(string url, string sessionId, int waitInSeconds = 0, [CallerMemberName] string caller = "")
 		{
 			return await SolverRequest(
 				JsonSerializer.Serialize
@@ -226,7 +227,8 @@ namespace BookNotifier.Services
 						cmd = "request.get",
 						url,
 						session = sessionId,
-						maxTimeout = 60000
+						maxTimeout = 60000,
+						waitInSeconds
 					}
 				), 
 				HttpMethod.Get, 

@@ -6,7 +6,9 @@ using System.Text;
 using BookNotifier.Services;
 using LiteroticaApi.Api;
 using LiteroticaApi.AuthClientData;
+using LiteroticaApi.AuthClientData.DataObjects;
 using LiteroticaApi.DataObjects;
+using Activity = LiteroticaApi.AuthClientData.DataObjects.Activity;
 
 namespace BookNotifier.Integrations.Literotica
 {
@@ -20,6 +22,14 @@ namespace BookNotifier.Integrations.Literotica
 			foreach (byte b in hashBytes) sb.Append(b.ToString("x2"));
 			return sb.ToString();
 		}
+
+		// A full catalog crawl is expensive (one throttled call per author), so it only happens on first run, for newly
+		// favourited authors, and for authors the followed-authors activity feed shows an unseen chapter for.
+		private const int ActivityWindow = 20;
+
+		// Activity entries already acted on this process, so one the catalog never resolves doesn't re-trigger a refresh
+		// every cycle. The client is recreated each cycle, hence static.
+		private static readonly HashSet<string> HandledActivityUrls = new(StringComparer.OrdinalIgnoreCase);
 
 		private readonly AuthClient _authClient = new();
 		private readonly string _username;
@@ -77,8 +87,13 @@ namespace BookNotifier.Integrations.Literotica
 			bool isFirstRun = known.Works.Count == 0 && known.Authors.Count == 0;
 			Log($"[literotica] Cached: {known.Works.Count} work(s) across {known.Authors.Count} author(s). IsFirstRun: {isFirstRun}");
 
-			Dictionary<string, LiteroticaKnownWork> knownWorksByKey = known.Works
-				.ToDictionary(static w => WorkKey(w.Author, w.Title), StringComparer.OrdinalIgnoreCase);
+			// Chapters are matched by URL (/s/<id>) across ALL of an author's cached works, never via the work's
+			// title: titles change on rename, and the same chapter can be listed under two series of one author.
+			Dictionary<string, LiteroticaKnownChapter> knownChaptersByUrl = known.Works
+				.SelectMany(static w => w.Chapters)
+				.DistinctBy(static c => c.Url, StringComparer.OrdinalIgnoreCase)
+				.ToDictionary(static c => c.Url, StringComparer.OrdinalIgnoreCase);
+			HashSet<string> seenChapterUrls = new(StringComparer.OrdinalIgnoreCase);
 
 			string[] newAuthorUsernames = [.. currentAuthorUsernames.Except(known.Authors, StringComparer.OrdinalIgnoreCase)];
 			Log($"[literotica] {newAuthorUsernames.Length} newly favourited author(s) to check.");
@@ -103,16 +118,19 @@ namespace BookNotifier.Integrations.Literotica
 					author.StoriesCount ?? 0);
 			}
 
+			HashSet<string> authorsToFetch = await FindAuthorsToFetchAsync(currentAuthorUsernames, newAuthorUsernames, known, knownChaptersByUrl, isFirstRun);
+			Log($"[literotica] Refreshing {authorsToFetch.Count}/{currentAuthorUsernames.Count} author(s).");
+
 			List<LiteroticaKnownWork> updatedWorks = [];
-			HashSet<string> touchedWorkKeys = [];
+			HashSet<string> fetchedAuthors = new(StringComparer.OrdinalIgnoreCase);
 			int newChapterCount = 0;
 			int authorIndex = 0;
 			Stopwatch stopwatch = Stopwatch.StartNew();
 
-			foreach (string authorUsername in currentAuthorUsernames)
+			foreach (string authorUsername in authorsToFetch)
 			{
 				authorIndex++;
-				Log($"[literotica] [{authorIndex}/{currentAuthorUsernames.Count}] Fetching works for {authorUsername}...");
+				Log($"[literotica] [{authorIndex}/{authorsToFetch.Count}] Fetching works for {authorUsername}...");
 
 				await Task.Delay(Random.Shared.Next(1000, 3001));
 
@@ -127,24 +145,18 @@ namespace BookNotifier.Integrations.Literotica
 					continue;
 				}
 
-				Log($"[literotica] [{authorIndex}/{currentAuthorUsernames.Count}] {authorUsername} has {works.Count} work(s).");
+				fetchedAuthors.Add(authorUsername);
+				bool isNewAuthor = newAuthorUsernames.Contains(authorUsername, StringComparer.OrdinalIgnoreCase);
+				Log($"[literotica] [{authorIndex}/{authorsToFetch.Count}] {authorUsername} has {works.Count} work(s).");
 
 				if (authorIndex == 1)
 				{
-					TimeSpan estimated = stopwatch.Elapsed * currentAuthorUsernames.Count;
+					TimeSpan estimated = stopwatch.Elapsed * authorsToFetch.Count;
 					Log($"[literotica] First author took {stopwatch.Elapsed.TotalSeconds:F1}s, estimated total: {estimated:mm\\:ss}");
 				}
 
 				foreach (StoryDatum work in works)
 				{
-					string workKey = WorkKey(authorUsername, work.Title);
-					touchedWorkKeys.Add(workKey);
-
-					knownWorksByKey.TryGetValue(workKey, out LiteroticaKnownWork? existingWork);
-					Dictionary<string, LiteroticaKnownChapter> existingChaptersByUrl = existingWork?.Chapters
-						.ToDictionary(static c => c.Url, StringComparer.OrdinalIgnoreCase)
-						?? [];
-
 					// A series has one chapter per part; a standalone story is a single chapter of itself.
 					IEnumerable<(string Title, long? Id, string Url, string DateApprove)> parts = work.Parts is { Count: > 0 }
 						? work.Parts.Select(static p => (p.Title, p.Id, p.Url, p.DateApprove))
@@ -155,7 +167,7 @@ namespace BookNotifier.Integrations.Literotica
 					{
 						string chapterUrl = $"https://www.literotica.com/s/{(id is null ? url : id)}";
 
-						if (existingChaptersByUrl.TryGetValue(chapterUrl, out LiteroticaKnownChapter? existingChapter))
+						if (knownChaptersByUrl.TryGetValue(chapterUrl, out LiteroticaKnownChapter? existingChapter))
 						{
 							chapters.Add(existingChapter);
 							continue;
@@ -165,10 +177,15 @@ namespace BookNotifier.Integrations.Literotica
 							? parsed
 							: DateTime.UtcNow;
 
-						chapters.Add(new LiteroticaKnownChapter(title, chapterUrl, publishedAt));
+						LiteroticaKnownChapter newChapter = new(title, chapterUrl, publishedAt);
+						chapters.Add(newChapter);
+
+						// Already announced under another series of the same author this cycle.
+						if (!seenChapterUrls.Add(chapterUrl)) continue;
 						newChapterCount++;
 
-						if (isFirstRun) continue;
+						// A newly favourited author is announced once above; their back catalog is saved silently.
+						if (isFirstRun || isNewAuthor) continue;
 
 						Log($"[literotica] New story found: {title} by {authorUsername}");
 						await NotificationService.SendNewLitStoryAsync(authorUsername, title, chapterUrl);
@@ -178,8 +195,9 @@ namespace BookNotifier.Integrations.Literotica
 				}
 			}
 
-			// Carry over works for authors that failed to fetch or were unfollowed this cycle.
-			LiteroticaKnownWork[] carriedOverWorks = [.. known.Works.Where(w => !touchedWorkKeys.Contains(WorkKey(w.Author, w.Title)))];
+			// Carry over works for authors that failed to fetch or were unfollowed this cycle. Keyed by author, not
+			// work title, so a renamed work is replaced instead of lingering as a stale duplicate.
+			LiteroticaKnownWork[] carriedOverWorks = [.. known.Works.Where(w => !fetchedAuthors.Contains(w.Author))];
 			if (carriedOverWorks.Length > 0)
 				Log($"[literotica] Carrying over {carriedOverWorks.Length} cached work(s) not touched this cycle.");
 			updatedWorks.AddRange(carriedOverWorks);
@@ -208,7 +226,57 @@ namespace BookNotifier.Integrations.Literotica
 			Log($"[literotica] Successfully ran watcher! {newChapterCount} new chapter(s), {updatedWorks.Count} total work(s) saved.");
 		}
 
-		private static string WorkKey(string author, string title) => $"{author}|{title}";
+		private async Task<HashSet<string>> FindAuthorsToFetchAsync(
+			HashSet<string> currentAuthors,
+			string[] newAuthors,
+			LiteroticaKnownData known,
+			Dictionary<string, LiteroticaKnownChapter> knownChaptersByUrl,
+			bool isFirstRun)
+		{
+			if (isFirstRun) return currentAuthors;
+
+			// New authors need their whole catalog; so do authors whose earlier fetch never produced any works.
+			HashSet<string> cachedAuthors = known.Works.Select(static w => w.Author).ToHashSet(StringComparer.OrdinalIgnoreCase);
+			HashSet<string> toFetch = new(newAuthors.Concat(currentAuthors.Where(a => !cachedAuthors.Contains(a))), StringComparer.OrdinalIgnoreCase);
+
+			Activity? activity = await _authClient.Activity.GetFollowedAuthorsActivityAsync(ActivityWindow);
+			if (activity is null || activity.Data.Count == 0)
+			{
+				LogError("[literotica] Failed to retrieve followed-authors activity, only refreshing new authors this cycle.");
+				return toFetch;
+			}
+
+			List<(string Author, string Url, string? Title)> unseen = [];
+			foreach (ActivityData entry in activity.Data.Where(static e => e.Action == "published-story"))
+			{
+				Story? story = entry.What?.Story;
+				if (story is null) continue;
+
+				string url = $"https://www.literotica.com/s/{(story.Id is null ? story.Url : story.Id)}";
+				string author = entry.Who.Username.ToString();
+
+				if (knownChaptersByUrl.ContainsKey(url) || HandledActivityUrls.Contains(url)) continue;
+				if (!currentAuthors.Contains(author)) continue;
+
+				unseen.Add((author, url, story.Title));
+			}
+
+			foreach ((string author, string url, string? title) in unseen)
+			{
+				Log($"[literotica] Unseen activity: '{title}' by {author}.");
+				toFetch.Add(author);
+				HandledActivityUrls.Add(url);
+			}
+
+			// Every entry in a full window unseen means the window may not reach back to the last run: resync everyone.
+			if (activity.Data.Count >= ActivityWindow && unseen.Count >= activity.Data.Count)
+			{
+				Log("[literotica] Activity window is entirely unseen, falling back to a full refresh.");
+				return currentAuthors;
+			}
+
+			return toFetch;
+		}
 
 		private async Task<IReadOnlyList<Author>> GetAllFavoriteAuthorsAsync()
 		{

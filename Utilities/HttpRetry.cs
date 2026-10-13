@@ -15,12 +15,11 @@ namespace BookNotifier.Utilities
 				{
 					using HttpResponseMessage response = await client.GetAsync(url, cancellationToken);
 
-					bool isWafChallenge = response.StatusCode == (HttpStatusCode)202 && response.Headers.Contains("x-amzn-waf-action");
-
-					if ((response.StatusCode is HttpStatusCode.ServiceUnavailable or (HttpStatusCode)429 || isWafChallenge) && attempt < maxRetries)
+					// A WAF challenge (202 + x-amzn-waf-action) won't clear by waiting; return it so the caller can fall back.
+					if (response.StatusCode is HttpStatusCode.ServiceUnavailable or (HttpStatusCode)429 && attempt < maxRetries)
 					{
 						TimeSpan delay = TimeSpan.FromSeconds(Math.Pow(2, attempt));
-						LogError($"{sender} Retry {attempt}/{maxRetries} for {url} due to {(isWafChallenge ? "WAF challenge" : (int)response.StatusCode)}. Waiting {delay.TotalSeconds}s");
+						LogError($"{sender} Retry {attempt}/{maxRetries} for {url} due to {(int)response.StatusCode}. Waiting {delay.TotalSeconds}s");
 						await Task.Delay(delay, cancellationToken);
 						continue;
 					}
