@@ -81,6 +81,19 @@ namespace BookNotifier
 		[SuppressMessage("ReSharper", "FunctionNeverReturns")]
 		private static async Task RunLoopAsync(string name, long recheckMs, Func<Task> action)
 		{
+			// Resume the interval across restarts: wait out whatever is left since the last finished run.
+			if (!RunOnce && await FileStoreService.LoadLastRunAsync(name) is { } lastRun)
+			{
+				TimeSpan remaining = lastRun + TimeSpan.FromMilliseconds(recheckMs) - DateTimeOffset.UtcNow;
+				// Clamp so a future timestamp (clock change) can't delay beyond one full interval.
+				remaining = TimeSpan.FromMilliseconds(Math.Min(remaining.TotalMilliseconds, recheckMs));
+				if (remaining > TimeSpan.Zero)
+				{
+					Log($"[{name}] Last ran {lastRun:u}, next run in {remaining:hh\\:mm\\:ss}.");
+					await Task.Delay(remaining);
+				}
+			}
+
 			while (true)
 			{
 				try
@@ -102,6 +115,7 @@ namespace BookNotifier
 
 				if (RunOnce) break;
 
+				await FileStoreService.SaveLastRunAsync(name, DateTimeOffset.UtcNow);
 				Log($"[{name}] Waiting {recheckMs}ms...");
 				await Task.Delay(TimeSpan.FromMilliseconds(recheckMs));
 			}

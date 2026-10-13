@@ -46,7 +46,8 @@ namespace BookNotifier.Integrations.RoyalRoad
 
 			Log($"[royalroad] Cached books: {knownFictions.Count}, IsFirstRun: {isFirstRun}");
 
-			Dictionary<string, RoyalRoadKnownFiction> knownByUrl = knownFictions.ToDictionary(static f => f.Url, StringComparer.OrdinalIgnoreCase);
+			// Keyed by numeric ID: URLs embed the title slug, which changes when an author renames a fiction.
+			Dictionary<string, RoyalRoadKnownFiction> knownById = knownFictions.ToDictionary(static f => FictionId(f.Url), StringComparer.OrdinalIgnoreCase);
 
 			List<RoyalRoadKnownFiction> updatedFictions = [];
 
@@ -64,7 +65,7 @@ namespace BookNotifier.Integrations.RoyalRoad
 					})
 					.ToList();
 
-				if (!knownByUrl.TryGetValue(normalizedUrl, out RoyalRoadKnownFiction? knownFiction))
+				if (!knownById.TryGetValue(FictionId(normalizedUrl), out RoyalRoadKnownFiction? knownFiction))
 				{
 					// Brand-new fiction
 					if (!isFirstRun)
@@ -86,12 +87,12 @@ namespace BookNotifier.Integrations.RoyalRoad
 				}
 
 				// Known fiction — diff chapters
-				HashSet<string> knownChapterUrls = knownFiction.Chapters
-					.Select(static c => c.Url)
+				HashSet<string> knownChapterIds = knownFiction.Chapters
+					.Select(static c => ChapterId(c.Url))
 					.ToHashSet(StringComparer.OrdinalIgnoreCase);
 
 				List<RoyalRoadKnownChapter> newChapters = currentChapters
-					.Where(c => !knownChapterUrls.Contains(c.Url))
+					.Where(c => !knownChapterIds.Contains(ChapterId(c.Url)))
 					.ToList();
 
 				foreach (RoyalRoadKnownChapter chapter in newChapters.Where(_ => !isFirstRun))
@@ -103,6 +104,7 @@ namespace BookNotifier.Integrations.RoyalRoad
 				updatedFictions.Add(knownFiction with
 				{
 					Title = book.Title.Trim(),
+					Url = normalizedUrl,
 					Chapters = currentChapters,
 					CoverUrl = book.CoverUrl ?? knownFiction.CoverUrl,
 					Status = book.Status
@@ -111,9 +113,9 @@ namespace BookNotifier.Integrations.RoyalRoad
 
 			// A book missing from this fetch is more likely a failed/empty request than a real
 			// unfavourite — keep the cached entry instead of silently dropping it.
-			HashSet<string> fetchedUrls = currentBooks.Select(static b => NormalizeUrl(b.Url)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+			HashSet<string> fetchedIds = currentBooks.Select(static b => FictionId(b.Url)).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-			foreach (RoyalRoadKnownFiction missing in knownFictions.Where(f => !fetchedUrls.Contains(f.Url)))
+			foreach (RoyalRoadKnownFiction missing in knownFictions.Where(f => !fetchedIds.Contains(FictionId(f.Url))))
 			{
 				LogError($"[royalroad] '{missing.Title}' missing from this fetch, keeping cached entry.");
 				updatedFictions.Add(missing);
@@ -180,7 +182,7 @@ namespace BookNotifier.Integrations.RoyalRoad
 			}
 			catch (Exception ex)
 			{
-				LogError($"[RoyalRoad] Failed to get book {url}: {ex.Message}");
+				LogError($"[royalroad] Failed to get book {url}: {ex.Message}");
 				return null;
 			}
 
@@ -188,7 +190,7 @@ namespace BookNotifier.Integrations.RoyalRoad
 
 			if (!titleMatch.Success)
 			{
-				LogError($"[RoyalRoad] Failed to parse title for: {url}");
+				LogError($"[royalroad] Failed to parse title for: {url}");
 				return null;
 			}
 
@@ -196,7 +198,7 @@ namespace BookNotifier.Integrations.RoyalRoad
 
 			if (!chaptersMatch.Success)
 			{
-				LogError($"[RoyalRoad] Failed to parse chapters for: {url}");
+				LogError($"[royalroad] Failed to parse chapters for: {url}");
 				return null;
 			}
 
@@ -204,7 +206,7 @@ namespace BookNotifier.Integrations.RoyalRoad
 
 			if (chapters is null)
 			{
-				LogError($"[RoyalRoad] Failed to deserialize chapters for: {url}");
+				LogError($"[royalroad] Failed to deserialize chapters for: {url}");
 				return null;
 			}
 
@@ -235,11 +237,21 @@ namespace BookNotifier.Integrations.RoyalRoad
 			"ONGOING", "HIATUS", "STALLED", "COMPLETED", "DROPPED", "STUB"
 		};
 		
+		private static string FictionId(string url) => FictionIdRegex().Match(url) is { Success: true } m ? m.Groups[1].Value : url;
+
+		private static string ChapterId(string url) => ChapterIdRegex().Match(url) is { Success: true } m ? m.Groups[1].Value : url;
+
 		private static string NormalizeUrl(string url)
 		{
 			Uri uri = new(url);
 			return uri.GetLeftPart(UriPartial.Path).TrimEnd('/');
 		}
+
+		[GeneratedRegex(@"/fiction/(\d+)")]
+		private static partial Regex FictionIdRegex();
+
+		[GeneratedRegex(@"/chapter/(\d+)")]
+		private static partial Regex ChapterIdRegex();
 
 		[GeneratedRegex("""<a class="btn btn-default btn-outline" href="(.+)">View Page<\/a>""", RegexOptions.Compiled)]
 		private partial Regex BookFavouriteRegex();

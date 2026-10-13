@@ -47,6 +47,33 @@ namespace BookNotifier.Services
 			await File.WriteAllTextAsync(FilePath(filename), JsonSerializer.Serialize(data, JsonOptions));
 		}
 
+		// Last finished run per notifier, so a container restart doesn't reset the recheck interval.
+		// Loops run concurrently and share one file, so read-modify-write is serialised.
+		private static readonly SemaphoreSlim ScheduleLock = new(1, 1);
+
+		public static async Task<DateTimeOffset?> LoadLastRunAsync(string notifier)
+		{
+			await ScheduleLock.WaitAsync();
+			try
+			{
+				Dictionary<string, DateTimeOffset> runs = await ReadAsync<Dictionary<string, DateTimeOffset>>("schedule.json", []);
+				return runs.TryGetValue(notifier, out DateTimeOffset last) ? last : null;
+			}
+			finally { ScheduleLock.Release(); }
+		}
+
+		public static async Task SaveLastRunAsync(string notifier, DateTimeOffset when)
+		{
+			await ScheduleLock.WaitAsync();
+			try
+			{
+				Dictionary<string, DateTimeOffset> runs = await ReadAsync<Dictionary<string, DateTimeOffset>>("schedule.json", []);
+				runs[notifier] = when;
+				await WriteAsync("schedule.json", runs);
+			}
+			finally { ScheduleLock.Release(); }
+		}
+
 		public static Task<List<GoodReadsKnownBook>> LoadGoodReadsKnownBookRecordsAsync() =>
 			ReadAsync<List<GoodReadsKnownBook>>("goodreads.json", []);
 

@@ -1,11 +1,14 @@
 using System.Net;
+using System.Runtime.CompilerServices;
 
 namespace BookNotifier.Utilities
 {
 	internal static class HttpRetry
 	{
-		public static async Task<(string Content, HttpStatusCode StatusCode)> GetWithRetryAsync(HttpClient client, string url, int maxRetries = 5, CancellationToken cancellationToken = default)
+		public static async Task<(string Content, HttpStatusCode StatusCode)> GetWithRetryAsync(HttpClient client, string url, int maxRetries = 5, CancellationToken cancellationToken = default, [CallerFilePath] string callerFile = "", [CallerMemberName] string caller = "")
 		{
+			string sender = $"[{Path.GetFileNameWithoutExtension(callerFile)}.{caller}]";
+
 			for (int attempt = 1; ; attempt++)
 			{
 				try
@@ -17,7 +20,7 @@ namespace BookNotifier.Utilities
 					if ((response.StatusCode is HttpStatusCode.ServiceUnavailable or (HttpStatusCode)429 || isWafChallenge) && attempt < maxRetries)
 					{
 						TimeSpan delay = TimeSpan.FromSeconds(Math.Pow(2, attempt));
-						LogError($"Retry {attempt}/{maxRetries} for {url} due to {(isWafChallenge ? "WAF challenge" : (int)response.StatusCode)}. Waiting {delay.TotalSeconds}s");
+						LogError($"{sender} Retry {attempt}/{maxRetries} for {url} due to {(isWafChallenge ? "WAF challenge" : (int)response.StatusCode)}. Waiting {delay.TotalSeconds}s");
 						await Task.Delay(delay, cancellationToken);
 						continue;
 					}
@@ -27,13 +30,13 @@ namespace BookNotifier.Utilities
 				catch (HttpRequestException ex) when (attempt < maxRetries)
 				{
 					TimeSpan delay = TimeSpan.FromSeconds(Math.Pow(2, attempt));
-					LogError($"Retry {attempt}/{maxRetries} for {url} due to {ex.Message}. Waiting {delay.TotalSeconds}s");
+					LogError($"{sender} Retry {attempt}/{maxRetries} for {url} due to {ex.Message}. Waiting {delay.TotalSeconds}s");
 					await Task.Delay(delay, cancellationToken);
 				}
 				catch (TaskCanceledException) when (attempt < maxRetries)
 				{
 					TimeSpan delay = TimeSpan.FromSeconds(Math.Pow(2, attempt));
-					LogError($"Retry {attempt}/{maxRetries} for {url} due to timeout. Waiting {delay.TotalSeconds}s");
+					LogError($"{sender} Retry {attempt}/{maxRetries} for {url} due to timeout. Waiting {delay.TotalSeconds}s");
 					await Task.Delay(delay, cancellationToken);
 				}
 			}
