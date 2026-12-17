@@ -1,9 +1,6 @@
-﻿using System.Diagnostics;
-using System.Globalization;
+﻿using System.Globalization;
 using System.Net;
-using System.ServiceModel.Syndication;
 using System.Text.RegularExpressions;
-using System.Xml;
 using BookNotifier.Services;
 using BookNotifier.Utilities;
 
@@ -53,31 +50,47 @@ namespace BookNotifier.Integrations.GoodReads
 			return content;
 		}
 
+		private async Task<string> GetStringViaFlareSolverAsync(Uri uri) => await GetStringViaFlareSolverAsync(uri.AbsoluteUri);
+
+		private async Task<IReadOnlyList<Uri>> GetShelfListAsync(string userId, string? shelf = null)
+		{
+			List<Uri> bookUrls = [];
+			string fetchUrl = $"https://www.goodreads.com/review/grid_widget/{userId}?cover_size=small&hide_link=true&hide_title=true&num_books=200&order=a{(string.IsNullOrWhiteSpace(shelf) ? string.Empty : $"&shelf={shelf}")}&sort=date_added";
+			string pageData = await GetStringViaFlareSolverAsync(fetchUrl);
+
+			string jsParse = pageData
+				[
+					pageData.IndexOf('\'')
+					..
+					pageData.LastIndexOf("\\n", StringComparison.Ordinal)
+				]
+				.Trim('\'')
+				.JsonHtmlDecode();
+
+			HtmlDocument document = HtmlDocument.Parse(jsParse);
+			foreach (HtmlElement element in document.QuerySelectorAll("img"))
+			{
+				if (!element.TryGetAttribute("src", out string? src)) continue;
+				if (string.IsNullOrEmpty(src)) continue;
+
+				Match match = Regex.Match(src, @"books\/\d+.\/(\d+)");
+				if (!match.Success) continue;
+
+				bookUrls.Add(new Uri($"https://www.goodreads.com/book/show/{match.Groups[1].Value}", UriKind.Absolute));
+				break;
+			}
+
+			
+			return bookUrls.AsReadOnly();
+		}
+
 		public async Task<IReadOnlyList<GoodReadsBookDetails>> GetReadingListBooksAsync(string userId, string? shelf = null)
 		{
 			Log($"[goodreads] Getting reading list for: {userId}...");
-			string url = $"https://www.goodreads.com/review/list_rss/{userId}" + $"{(string.IsNullOrWhiteSpace(shelf) ? string.Empty : $"?shelf={shelf}")}";
 
-			string xmlContent = await GetStringWithRetryAsync(url);
+			IReadOnlyList<Uri> bookUrls = await GetShelfListAsync(userId, shelf);
 
-			using XmlReader reader = XmlReader.Create(new StringReader(xmlContent));
-
-			SyndicationFeed feed = SyndicationFeed.Load(reader);
-
-			Uri[] bookUrls =
-			[
-				..
-				from SyndicationItem item in feed.Items
-				let doc = HtmlDocument.Parse(item.Summary.Text)
-				let href = doc
-					.GetElementsByTagName("a")
-					.FirstOrDefault()
-					?.GetAttribute("href")
-				where Uri.IsWellFormedUriString(href, UriKind.Absolute)
-				select new Uri(href!)
-			];
-
-			Log($"[goodreads] Found {bookUrls.Length} book(s) urls...");
+			Log($"[goodreads] Found {bookUrls.Count} book(s) urls...");
 
 			// A few at a time: firing every book at once is what trips GoodReads' AWS WAF.
 			using SemaphoreSlim gate = new(MaxConcurrentBookFetches);
@@ -109,7 +122,7 @@ namespace BookNotifier.Integrations.GoodReads
 
 		public async Task<GoodReadsBookDetails> GetBookDetailsAsync(Uri url)
 		{
-			string html = await GetStringWithRetryAsync(url);
+			string html = await GetStringViaFlareSolverAsync(url);
 
 			HtmlDocument doc = HtmlDocument.Parse(html);
 
@@ -225,7 +238,7 @@ namespace BookNotifier.Integrations.GoodReads
 				return details;
 			}
 
-			string html = await GetStringWithRetryAsync(details.Series.Url);
+			string html = await GetStringViaFlareSolverAsync(details.Series.Url);
 
 			HtmlDocument doc = HtmlDocument.Parse(html);
 
@@ -294,7 +307,7 @@ namespace BookNotifier.Integrations.GoodReads
 				string html;
 				try
 				{
-					html = await GetStringWithRetryAsync(page == 1 ? listUrl : $"{listUrl}?page={page}");
+					html = await GetStringViaFlareSolverAsync(page == 1 ? listUrl : $"{listUrl}?page={page}");
 				}
 				catch (HttpRequestException ex) when (page > 1 && ex.StatusCode == HttpStatusCode.NotFound)
 				{
@@ -409,27 +422,6 @@ namespace BookNotifier.Integrations.GoodReads
 			return DateTime.TryParse(dateText, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime parsed)
 				? parsed
 				: null;
-		}
-
-		private async Task<string> GetStringWithRetryAsync(Uri url, int maxRetries = 5,
-			CancellationToken cancellationToken = default) =>
-			await GetStringWithRetryAsync(url.AbsoluteUri, maxRetries, cancellationToken);
-
-		private async Task<string> GetStringWithRetryAsync(string url, int maxRetries = 5, CancellationToken cancellationToken = default)
-		{
-			(string content, HttpStatusCode statusCode) = await HttpRetry.GetWithRetryAsync(_client, url, maxRetries, cancellationToken);
-
-			// The WAF challenge is either an HTML page carrying AwsWafIntegration, or a bare 202 with an empty body.
-			if (content.Contains("AwsWafIntegration", StringComparison.Ordinal) || (statusCode == HttpStatusCode.Accepted && string.IsNullOrWhiteSpace(content)))
-			{
-				Log($"[goodreads] Hit AWS WAF challenge for {url}, falling back to FlareSolver...");
-				return await GetStringViaFlareSolverAsync(url);
-			}
-
-			if (!HttpRetry.IsSuccess(statusCode))
-				throw new HttpRequestException($"Request failed with status code {(int)statusCode} for {url}", null, statusCode);
-
-			return content;
 		}
 
 		public async Task RunAsync(IReadOnlyList<GoodReadsBookDetails> readingListData, Dictionary<string, List<GoodReadsBook>> authorBooks)

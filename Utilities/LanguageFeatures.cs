@@ -1,4 +1,6 @@
-﻿using System.Text;
+﻿using System.Diagnostics.CodeAnalysis;
+using System.Runtime.InteropServices.JavaScript;
+using System.Text;
 
 namespace BookNotifier.Utilities
 {
@@ -17,5 +19,15 @@ namespace BookNotifier.Utilities
 		}
 
 		public static string ToBase64(this string input) => Convert.ToBase64String(Encoding.UTF8.GetBytes(input));
+
+		[SuppressMessage("ReSharper", "ForCanBeConvertedToForeach")]
+		[SuppressMessage("ReSharper", "LoopCanBeConvertedToQuery")]
+		public static bool IsInt(this string input)
+		{
+			for (int curChar = 0; curChar < input.Length; curChar++)
+				if (!char.IsAsciiDigit(input[curChar])) 
+					return false;
+			return true;
+		}
 	}
 }

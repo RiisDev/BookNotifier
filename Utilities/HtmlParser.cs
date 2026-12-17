@@ -275,6 +275,11 @@ public sealed class HtmlElement(string tagName, Dictionary<string, string> attri
 
 	public string? GetAttribute(string name) => Attributes.GetValueOrDefault(name);
 
+	public bool TryGetAttribute(string name, out string? attribute)
+	{
+		return Attributes.TryGetValue(name, out attribute);
+	}
+
 	public string? RegexGetInnerAttribute(string attributeName)
 	{
 		string pattern = $"""{Regex.Escape(attributeName)}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""";
@@ -1133,5 +1138,15 @@ public static class HtmlElementQueryExtensions
 	extension(string input)
 	{
 		public string HtmlDecode() => System.Web.HttpUtility.HtmlDecode(input);
+
+		public string JsonHtmlDecode()
+		{
+			return input
+				.HtmlDecode()
+				.Replace("\\/", "/")
+				.Replace("\\n", "\n")
+				.Replace("\\\"", "\"")
+				.Trim();
+		}
 	}
 }
