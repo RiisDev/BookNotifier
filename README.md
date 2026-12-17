@@ -26,19 +26,17 @@ One container, one `.env` file. Run one notifier or all five concurrently.
 - Docker installed
 - Accounts on whichever platforms you want to monitor
 - A Discord Webhook URL
-
-> [!IMPORTANT]
-> AO3, ScribbleHub and RoyalRoad require a [FlareSolver](https://github.com/FlareSolverr/FlareSolverr) instance (`FLARESOLVER_URL`). The container refuses to start if one of them is enabled without it. GoodReads uses it as a fallback when GoodReads' bot protection blocks a request.
+- [FlareSolver](https://github.com/FlareSolverr/FlareSolverr) instance (`FLARESOLVER_URL`) (Unless strictly using literotica)
 
 ---
 
 ## Launch Options
 
-| Launch Parameter | Description																			|
-| ---------------- | -------------------------------------------------------------------------------------- |
-| `--runonce`      | No matter the retry duration, the program will exit after all notifiers run.			|
+| Launch Parameter | Description                                                                                                                                 |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--runonce`      | No matter the retry duration, the program will exit after all notifiers run.                                                                |
 | `--ignore-post`  | Incase you just want the data files, you can ignore posting and it will run normally. Skipped notifications are logged as `would send ...`. |
-| `--selftest`     | Runs the built-in helper checks and exits.																|
+| `--selftest`     | Runs the built-in helper checks and exits.                                                                                                  |
 
 ---
 
@@ -119,9 +117,9 @@ docker run -d \
 
 | Variable           | Description                                                                                                          |
 | ------------------ | -------------------------------------------------------------------------------------------------------------------- |
-| `NOTIFIER`         | Comma-separated list of notifiers to run. Valid values: `goodreads`, `scribblehub`, `literotica`, `royalroad`, `ao3`  |
+| `NOTIFIER`         | Comma-separated list of notifiers to run. Valid values: `goodreads`, `scribblehub`, `literotica`, `royalroad`, `ao3` |
 | `WEBHOOK`          | Discord webhook URL where notifications will be sent                                                                 |
-| `FLARESOLVER_URL`  | URL of a FlareSolverr instance (e.g. `http://flaresolverr:8191/v1`). Required for `scribblehub`, `royalroad` and `ao3`; fallback for `goodreads` |
+| `FLARESOLVER_URL`  | URL of a FlareSolverr instance (e.g. `http://flaresolverr:8191/v1`). Required for all except literotica              |
 
 ### GoodReads
 
@@ -140,11 +138,11 @@ docker run -d \
 
 ### Ao3
 
-| Variable                  | Description                                                                 |
-| ------------------------- | --------------------------------------------------------------------------- |
-| `AO3_RECHECK_MS`			| Interval in milliseconds between checks											  |
-| `AO3_USERNAME`			| Your Ao3 username																	  |
-| `AO3_PSEUDO`				| Your Ao3 pseudoname																  |
+| Variable                  | Description                            |
+| ------------------------- | -------------------------------------  |
+| `AO3_RECHECK_MS`          | Interval in milliseconds between checks|
+| `AO3_USERNAME`            | Your Ao3 username                      |
+| `AO3_PSEUDO`              | Your Ao3 pseudoname                    |
 
 ### Literotica
 
@@ -167,7 +165,8 @@ docker run -d \
 
 Each enabled notifier runs concurrently in its own loop on its own interval. They do not block or affect each other.
 
-**GoodReads** fetches your shelf, collects all distinct authors, retrieves their **full** book lists (`/author/list`, all pages, not just the top 10), and checks for new standalone books and series entries against the local cache. Books are matched by their GoodReads ID, so retitled books aren't re-announced. Book pages are loaded a few at a time; if GoodReads' bot protection blocks a request it automatically retries through FlareSolver. The first run after upgrading to full author lists saves the extra books silently (marker file `data/goodreads.fulllist`).
+**GoodReads** fetches your shelf, collects all distinct authors, retrieves their **full** book lists (`/author/list`, all pages, not just the top 10), and checks for new standalone books and series entries against the local cache. Books are matched by their GoodReads ID, so retitled books aren't re-announced. Book pages are loaded a few at a time; The first run after upgrading to full author lists saves the extra books silently (marker file `data/goodreads.fulllist`).
+> Goodreads now has a limit of 200 books per shelf (not their limit, a limit for how I pull books)
 
 **ScribbleHub** fetches your PUBLIC reading list and each story's full table of contents, then compares the latest chapter against the cache. FlareSolver is REQUIRED.
 
@@ -191,7 +190,7 @@ Each enabled notifier runs concurrently in its own loop on its own interval. The
 | ScribbleHub  | New story on reading list; new chapter released |
 | Literotica   | New story from a favourite author               |
 | RoyalRoad    | New story on reading list; new chapter released |
-| Ao3		   | New story on reading list; new chapter released |
+| Ao3          | New story on reading list; new chapter released |
 
 ---
 
